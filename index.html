@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Math Symbol Recognition</title>
+<style>
+  :root { --bg:#f5f6f4; --card:#fff; --ink:#1c2422; --soft:#5d6966; --line:#d8ddda; --accent:#0b6b5b; --bad:#a63a26; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141917; --card:#1e2522; --ink:#e9eeeb; --soft:#a2aeaa; --line:#36403c; --accent:#54c2ab; --bad:#f0907c; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui, sans-serif; }
+  main { max-width:520px; margin:0 auto; padding:16px; display:grid; gap:14px; }
+  h1 { font-size:1.3rem; margin:0; } p { margin:0; color:var(--soft); font-size:.92rem; }
+  #stage { position:relative; aspect-ratio:1; background:#000; border-radius:12px; overflow:hidden; }
+  #view { width:100%; height:100%; display:block; }
+  #guide { position:absolute; inset:12%; border:2px dashed #fff; border-radius:8px; opacity:.85; pointer-events:none; }
+  #hint { position:absolute; inset:0; display:grid; place-items:center; color:#fff; text-align:center; padding:20%; }
+  #result { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; display:grid; grid-template-columns:1fr auto; gap:14px; align-items:center; }
+  #answer { font-size:2rem; font-weight:650; line-height:1.15; }
+  #seen { width:84px; height:84px; image-rendering:pixelated; border:1px solid var(--line); background:#fff; display:block; }
+  figure { margin:0; text-align:center; } figcaption { font-size:.75rem; color:var(--soft); }
+  .bar { display:grid; grid-template-columns:62px 1fr 44px; gap:8px; align-items:center; font-size:.88rem; }
+  .bar i { display:block; height:8px; background:var(--accent); border-radius:4px; min-width:1px; }
+  .bar b { font-weight:400; text-align:right; font-variant-numeric:tabular-nums; }
+  #bars { grid-column:1/-1; display:grid; gap:4px; }
+  .buttons { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  button, label.btn { font:inherit; min-height:46px; padding:10px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; display:grid; place-items:center; text-align:center; }
+  button.main { background:var(--accent); color:var(--bg); border-color:transparent; font-weight:600; }
+  button:disabled { opacity:.45; cursor:default; }
+  input[type=file] { position:absolute; width:1px; height:1px; opacity:0; }
+  label.btn:focus-within, button:focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+  #status { font-size:.9rem; color:var(--soft); white-space:pre-line; } #status.bad { color:var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Math symbol recognition</h1>
+  <p>Draw ∞, ∫, π, √ or ∑ large, with a thin dark pen on plain white paper. Keep only that symbol inside the dashed frame.</p>
+  <div id="stage"><canvas id="view" width="640" height="640"></canvas><div id="guide"></div><div id="hint">Start the camera or choose a photo</div></div>
+  <section id="result" aria-live="off">
+    <div><div id="answer">–</div><p id="speed">No image yet</p></div>
+    <figure><canvas id="seen" width="64" height="64"></canvas><figcaption>model sees</figcaption></figure>
+    <div id="bars"></div>
+  </section>
+  <div class="buttons">
+    <button id="live" class="main" disabled>Start camera</button>
+    <button id="flip" disabled>Switch camera</button>
+    <label class="btn">Choose photo<input id="photo" type="file" accept="image/*"></label>
+    <button id="bench" disabled>Run test set</button>
+    <label class="btn">Load model (.onnx)<input id="modelFile" type="file" accept=".onnx"></label>
+    <label class="btn">Load test_data.bin<input id="testFile" type="file" accept=".bin"></label>
+  </div>
+  <div id="status" role="status">Loading…</div>
+  <p>Everything runs on this device. No image is uploaded.</p>
+</main>
+<video id="video" playsinline muted hidden></video>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.wasm.min.js"></script>
+<script>
+const CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
+const MODEL = "E_int8.onnx", TEST = "test_data.bin";
+const NAMES = ["∞ infinity", "∫ integral", "π pi", "√ root", "∑ sum"];
+const MEAN = [0.485, 0.456, 0.406], STD = [0.229, 0.224, 0.225];
+const S = 300;                                    // working size of the cut-out in pixels
+const $ = id => document.getElementById(id);
+const view = $("view").getContext("2d"), video = $("video");
+const work = document.createElement("canvas"); work.width = work.height = S;
+const wctx = work.getContext("2d", { willReadFrequently: true });
+let session = null, test = null, stream = null, facing = "environment", live = false, busy = false, fps = 0;
+
+const say = (t, bad) => { $("status").textContent = t; $("status").classList.toggle("bad", !!bad); };
+const buttons = () => { $("live").disabled = !session || busy; $("flip").disabled = !live; $("bench").disabled = !session || !test || busy; };
+NAMES.forEach(n => { const d = document.createElement("div"); d.className = "bar"; d.innerHTML = `<span>${n.split(" ")[0]}</span><i style="width:0"></i><b>–</b>`; $("bars").append(d); });
+
+/* ---------- model ---------- */
+async function setModel(bytes, name) {
+  ort.env.wasm.wasmPaths = CDN; ort.env.wasm.numThreads = 1;
+  session = await ort.InferenceSession.create(new Uint8Array(bytes), { executionProviders: ["wasm"] });
+  say(`Model ready: ${name} (${(bytes.byteLength / 1e6).toFixed(1)} MB)`); buttons();
+}
+async function predict(gray) {                    // gray: 64 x 64 values 0-255
+  const x = new Float32Array(3 * 4096);
+  for (let c = 0; c < 3; c++) for (let i = 0; i < 4096; i++) x[c * 4096 + i] = (gray[i] / 255 - MEAN[c]) / STD[c];
+  const out = await session.run({ image: new ort.Tensor("float32", x, [1, 3, 64, 64]) });
+  return Array.from(out.scores.data);
+}
+const argmax = a => a.indexOf(Math.max(...a));
+
+/* ---------- photo -> clean 64 x 64 symbol, like the training images ---------- */
+function resize(src, w, h, W, H) {                // bilinear, pixel centres aligned
+  const out = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const fx = Math.min(Math.max((x + .5) * w / W - .5, 0), w - 1), fy = Math.min(Math.max((y + .5) * h / H - .5, 0), h - 1);
+    const x0 = fx | 0, y0 = fy | 0, x1 = Math.min(x0 + 1, w - 1), y1 = Math.min(y0 + 1, h - 1), a = fx - x0, b = fy - y0;
+    out[y * W + x] = (src[y0*w+x0]*(1-a) + src[y0*w+x1]*a)*(1-b) + (src[y1*w+x0]*(1-a) + src[y1*w+x1]*a)*b;
+  }
+  return out;
+}
+function extract(rgba) {
+  const n = S * S, g = new Float32Array(n), I = new Float64Array((S + 1) * (S + 1));
+  for (let i = 0; i < n; i++) g[i] = .299 * rgba[4*i] + .587 * rgba[4*i+1] + .114 * rgba[4*i+2];
+  for (let y = 0; y < S; y++) { let r = 0; for (let x = 0; x < S; x++) { r += g[y*S+x]; I[(y+1)*(S+1)+x+1] = I[y*(S+1)+x+1] + r; } }
+  const R = 35, ink = new Float32Array(n);        // compare each pixel with its surroundings: removes shadows
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const x0 = Math.max(0, x-R), x1 = Math.min(S, x+R+1), y0 = Math.max(0, y-R), y1 = Math.min(S, y+R+1);
+    const mean = (I[y1*(S+1)+x1] - I[y0*(S+1)+x1] - I[y1*(S+1)+x0] + I[y0*(S+1)+x0]) / ((x1-x0)*(y1-y0));
+    ink[y*S+x] = Math.max(0, mean - g[y*S+x]);
+  }
+  const top = Float32Array.from(ink).sort()[Math.floor(n * .998)];
+  if (top < 30) return null;
+  const limit = Math.max(22, .4 * top), mask = new Uint8Array(n), seen = new Uint8Array(n);
+  for (let i = 0; i < n; i++) mask[i] = ink[i] > limit ? 1 : 0;
+  let parts = [];                                 // connected strokes; tiny specks are dropped
+  for (let i = 0; i < n; i++) if (mask[i] && !seen[i]) {
+    const p = [i]; seen[i] = 1;
+    for (let k = 0; k < p.length; k++) { const q = p[k], X = q % S, Y = (q / S) | 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const a = X+dx, b = Y+dy, j = b*S+a;
+        if (a >= 0 && b >= 0 && a < S && b < S && mask[j] && !seen[j]) { seen[j] = 1; p.push(j); } } }
+    parts.push(p);
+  }
+  const big = Math.max(...parts.map(p => p.length));
+  parts = parts.filter(p => p.length >= Math.max(12, big * .06));
+  if (!parts.length) return null;
+  let x0 = S, x1 = 0, y0 = S, y1 = 0;
+  for (const p of parts) for (const q of p) { const X = q % S, Y = (q / S) | 0; x0 = Math.min(x0,X); x1 = Math.max(x1,X); y0 = Math.min(y0,Y); y1 = Math.max(y1,Y); }
+  const w = x1-x0+1, h = y1-y0+1, side = Math.max(w, h);
+  if (side < 30) return null;
+  const ox = (side-w)/2, oy = (side-h)/2, N = 45, sum = new Float32Array(N*N), scale = N/side;
+  for (const p of parts) for (const q of p) {     // shrink to 45 x 45 like the dataset
+    const X = Math.min(N-1, ((q%S - x0 + ox + .5) * scale) | 0), Y = Math.min(N-1, ((((q/S)|0) - y0 + oy + .5) * scale) | 0);
+    sum[Y*N+X] += scale * scale;
+  }
+  for (let i = 0; i < sum.length; i++) sum[i] = 255 - 255 * Math.min(1, sum[i] * 1.5);
+  return resize(sum, N, N, 64, 64);
+}
+
+/* ---------- show results ---------- */
+function show(scores, gray, ms) {
+  const m = Math.max(...scores), e = scores.map(s => Math.exp(s - m)), t = e.reduce((a, b) => a + b), p = e.map(v => v / t), k = argmax(p);
+  $("answer").textContent = p[k] < .6 ? "Not sure" : NAMES[k];
+  $("speed").textContent = `Model: ${ms.toFixed(1)} ms` + (live && fps ? ` · ${fps.toFixed(0)} images/s` : "");
+  [...$("bars").children].forEach((d, i) => { d.children[1].style.width = p[i]*100 + "%"; d.children[2].textContent = Math.round(p[i]*100) + "%"; });
+  const im = new ImageData(64, 64);
+  for (let i = 0; i < 4096; i++) { im.data[4*i] = im.data[4*i+1] = im.data[4*i+2] = gray[i]; im.data[4*i+3] = 255; }
+  $("seen").getContext("2d").putImageData(im, 0, 0);
+}
+async function recognise() {                      // uses the area inside the dashed frame
+  wctx.drawImage($("view"), 77, 77, 486, 486, 0, 0, S, S);
+  const gray = extract(wctx.getImageData(0, 0, S, S).data);
+  if (!gray) { $("answer").textContent = "–"; $("speed").textContent = "No symbol found in the frame"; return; }
+  const t = performance.now(), scores = await predict(gray);
+  show(scores, gray, performance.now() - t);
+}
+function drawSquare(src, w, h, whole) {
+  view.fillStyle = "#fff"; view.fillRect(0, 0, 640, 640);
+  if (whole) { const s = 486 / Math.max(w, h); view.drawImage(src, 320 - w*s/2, 320 - h*s/2, w*s, h*s); }
+  else { const m = Math.min(w, h); view.drawImage(src, (w-m)/2, (h-m)/2, m, m, 0, 0, 640, 640); }
+  $("hint").hidden = true; $("hint").style.display = "none";
+}
+
+/* ---------- camera ---------- */
+function stop() { live = false; if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; $("live").textContent = "Start camera"; buttons(); }
+async function start() {
+  if (!navigator.mediaDevices?.getUserMedia) return say("The live camera needs an https:// address. You can still use “Choose photo”.", true);
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: facing } }, audio: false });
+    video.srcObject = stream; await video.play();
+  } catch (e) { stop(); return say("Camera could not start: " + e.message, true); }
+  live = true; fps = 0; $("live").textContent = "Stop camera"; buttons(); loop(stream);
+}
+async function loop(mine) {
+  let last = performance.now();
+  while (live && stream === mine) {
+    if (video.videoWidth) { drawSquare(video, video.videoWidth, video.videoHeight); try { await recognise(); } catch (e) { stop(); return say("Error: " + e.message, true); } }
+    await new Promise(r => setTimeout(r, 60));
+    const now = performance.now(); fps = fps ? fps*.8 + 200/(now-last) : 1000/(now-last); last = now;
+  }
+}
+$("live").onclick = () => live ? stop() : start();
+$("flip").onclick = () => { facing = facing === "environment" ? "user" : "environment"; stop(); start(); };
+$("photo").onchange = async e => {
+  const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+  if (!session) return say("Load the model first.", true);
+  stop();
+  try { const b = await createImageBitmap(f); drawSquare(b, b.width, b.height, true); await recognise(); }
+  catch (err) { say("Could not read this photo: " + err.message, true); }
+};
+
+/* ---------- accuracy and speed on the test images ---------- */
+function setTest(buf) {
+  if (buf.byteLength % 4097) throw new Error("this is not test_data.bin from the notebook");
+  const n = buf.byteLength / 4097; test = { n, x: new Uint8Array(buf, 0, n*4096), y: new Uint8Array(buf, n*4096, n) }; buttons();
+}
+$("bench").onclick = async () => {
+  stop(); busy = true; buttons(); let wrong = 0; const times = [];
+  try {
+    for (let i = 0; i < 20; i++) await predict(test.x.subarray(0, 4096));
+    const begin = performance.now();
+    for (let i = 0; i < test.n; i++) {
+      const t = performance.now(), s = await predict(test.x.subarray(i*4096, (i+1)*4096)); times.push(performance.now() - t);
+      if (argmax(s) !== test.y[i]) wrong++;
+      if (i % 50 === 0) { say(`Testing ${i} of ${test.n}…`); await new Promise(r => setTimeout(r)); }
+    }
+    times.sort((a, b) => a - b);
+    say(`Test on this device\nAccuracy: ${(100*(1 - wrong/test.n)).toFixed(1)}% (${wrong} of ${test.n} wrong)\nAverage: ${(times.reduce((a,b)=>a+b)/test.n).toFixed(2)} ms per image\nSlowest 5%: over ${times[Math.floor(test.n*.95)].toFixed(2)} ms\nTotal: ${((performance.now()-begin)/1000).toFixed(1)} s`);
+  } catch (e) { say("Test failed: " + e.message, true); }
+  busy = false; buttons();
+};
+const pick = (id, use) => $(id).onchange = async e => { const f = e.target.files[0]; e.target.value = ""; if (f) try { await use(await f.arrayBuffer(), f.name); } catch (err) { say(`Could not load ${f.name}: ${err.message}`, true); } };
+pick("modelFile", (b, n) => { stop(); return setModel(b, n); });
+pick("testFile", (b, n) => { setTest(b); say(`${test.n} test images loaded`); });
+
+(async () => {
+  if (!window.ort) return say("The model runtime could not be loaded. Check your internet connection and reload.", true);
+  const get = async f => { try { const r = await fetch(f); return r.ok ? await r.arrayBuffer() : null; } catch { return null; } };
+  const t = await get(TEST); if (t) try { setTest(t); } catch {}
+  const m = await get(MODEL);
+  if (!m) return say(`${MODEL} was not found next to this page. Use “Load model (.onnx)”.`);
+  try { await setModel(m, MODEL); } catch (e) { say("Could not load the model: " + e.message, true); }
+})();
+</script>
+</body>
+</html>
